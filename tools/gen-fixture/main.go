@@ -68,32 +68,43 @@ var fixtures = []curveFixture{
 }
 
 func main() {
-	outDir := filepath.Join("rust", "token-format", "testdata")
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		fmt.Fprintln(os.Stderr, "gen-fixture: mkdir:", err)
+	// Errors travel back as values rather than ending the process where they
+	// happen: an os.Exit buried in a helper cannot be exercised by a test, so
+	// every one of these branches would be unreachable and unverified.
+	if err := run(filepath.Join("rust", "token-format", "testdata"), fixtures); err != nil {
+		fmt.Fprintln(os.Stderr, "gen-fixture:", err)
 		os.Exit(1)
-	}
-	for _, f := range fixtures {
-		write(outDir, f)
 	}
 }
 
-func write(outDir string, f curveFixture) {
+// run takes the fixture list rather than reading the package-level one so a
+// test can hand it a fixture that fails, and check that one bad curve stops
+// the run instead of leaving a half-written set behind.
+func run(outDir string, list []curveFixture) error {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", outDir, err)
+	}
+	for _, f := range list {
+		if err := write(outDir, f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func write(outDir string, f curveFixture) error {
 	seed, err := hex.DecodeString(f.seed)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "gen-fixture: bad hex constant:", err)
-		os.Exit(1)
+		return fmt.Errorf("bad hex constant for %s: %w", f.alg, err)
 	}
 	key, err := ecdsa.ParseRawPrivateKey(f.curve, seed)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "gen-fixture: parse fixed %s key: %v\n", f.curve.Params().Name, err)
-		os.Exit(1)
+		return fmt.Errorf("parse fixed %s key: %w", f.curve.Params().Name, err)
 	}
 
 	km, err := accesstoken.NewKeyManager(key, f.keyID)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "gen-fixture:", err)
-		os.Exit(1)
+		return err
 	}
 
 	now := time.Now()
@@ -106,38 +117,39 @@ func write(outDir string, f curveFixture) {
 		TTL:      time.Hour,
 	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "gen-fixture: issue:", err)
-		os.Exit(1)
+		return fmt.Errorf("issue: %w", err)
 	}
 
 	jwks, err := json.MarshalIndent(km.JWKS(), "", "  ")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "gen-fixture: marshal jwks:", err)
-		os.Exit(1)
+		return fmt.Errorf("marshal jwks: %w", err)
 	}
 
 	// Also dump the raw private key PEM, purely for anyone regenerating the
-	// fixture by hand later or cross-checking with another tool — not
+	// fixture by hand later or cross-checking with another tool - not
 	// consumed by the Rust tests, which only ever see the public JWKS.
 	keyDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "gen-fixture: marshal key:", err)
-		os.Exit(1)
+		return fmt.Errorf("marshal key: %w", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
-	writeFile(filepath.Join(outDir, "token"+f.suffix+".txt"), []byte(token+"\n"))
-	writeFile(filepath.Join(outDir, "jwks"+f.suffix+".json"), append(jwks, '\n'))
-	writeFile(filepath.Join(outDir, "signing_key"+f.suffix+".pem"), keyPEM)
+	for _, out := range []struct {
+		name string
+		data []byte
+	}{
+		{"token" + f.suffix + ".txt", []byte(token + "\n")},
+		{"jwks" + f.suffix + ".json", append(jwks, '\n')},
+		{"signing_key" + f.suffix + ".pem", keyPEM},
+	} {
+		path := filepath.Join(outDir, out.name)
+		if err := os.WriteFile(path, out.data, 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", path, err)
+		}
+	}
 
 	fmt.Printf("wrote %s fixture (%s) to %s (issued_at=%s, expires_at=%s)\n",
 		f.curve.Params().Name, f.alg, outDir,
 		now.Format(time.RFC3339), now.Add(time.Hour).Format(time.RFC3339))
-}
-
-func writeFile(path string, data []byte) {
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		fmt.Fprintln(os.Stderr, "gen-fixture: write", path, ":", err)
-		os.Exit(1)
-	}
+	return nil
 }
