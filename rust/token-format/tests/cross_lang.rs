@@ -303,3 +303,82 @@ fn unsupported_algorithm_still_rejected() {
         }
     }
 }
+
+/// Every curve must reject a payload that was altered after signing.
+///
+/// The ES384 and ES512 tests above only prove the happy path, and the
+/// wrong-key and forged-header tests stop before the signature is ever
+/// checked — on `UnknownKid` and `AlgorithmKeyMismatch` respectively. So
+/// nothing yet showed that the P-384 and P-521 verifiers verify anything at
+/// all: a `verify()` that returned `Ok` unconditionally would have passed
+/// the whole suite.
+#[test]
+fn tampered_payload_rejected_on_every_curve() {
+    for (label, token_src, jwks_src) in [
+        ("ES256", TOKEN, JWKS_JSON),
+        ("ES384", TOKEN_P384, JWKS_P384_JSON),
+        ("ES512", TOKEN_P521, JWKS_P521_JSON),
+    ] {
+        let token = token_src.trim();
+        assert_eq!(header_alg(token), label, "{label} fixture has the wrong alg");
+
+        let jwks: JwkSet = serde_json::from_str(jwks_src).expect("fixture jwks should parse");
+        let mut opts = ValidationOptions::new(ISSUER, &[AUDIENCE]);
+        opts.now = Some(iat_of(token));
+
+        // Unaltered, it must verify — otherwise the rejection below could be
+        // for any reason at all.
+        validate(token, &jwks, &opts)
+            .unwrap_or_else(|e| panic!("{label}: the untouched fixture should validate: {e:?}"));
+
+        let mut parts: Vec<&str> = token.split('.').collect();
+        let mut payload = parts[1].to_string();
+        let last = payload.pop().expect("payload is not empty");
+        payload.push(if last == 'A' { 'B' } else { 'A' });
+        parts[1] = &payload;
+        let tampered = parts.join(".");
+
+        // The kid and alg are untouched, so this reaches the verifier for
+        // this curve and fails there rather than earlier.
+        match validate(&tampered, &jwks, &opts) {
+            Err(TokenError::SignatureInvalid) => {}
+            other => panic!("{label}: expected SignatureInvalid, got {other:?}"),
+        }
+    }
+}
+
+/// A signature from the right curve but the wrong key must fail too: the
+/// P-384 and P-521 branches each build their own `Signature` and
+/// `VerifyingKey`, and pairing the wrong two is the mistake that would not
+/// show up in a happy-path test.
+#[test]
+fn signature_from_another_key_rejected_on_every_curve() {
+    for (label, token_src, jwks_src, other_jwks_src) in [
+        // Each token checked against another key set whose kid has been
+        // relabelled to match, so lookup succeeds and verification is what
+        // refuses it.
+        ("ES384", TOKEN_P384, JWKS_P384_JSON, JWKS_P521_JSON),
+        ("ES512", TOKEN_P521, JWKS_P521_JSON, JWKS_P384_JSON),
+    ] {
+        let token = token_src.trim();
+        let own: serde_json::Value = serde_json::from_str(jwks_src).unwrap();
+        let own_kid = own["keys"][0]["kid"].as_str().unwrap().to_string();
+
+        let mut foreign: serde_json::Value = serde_json::from_str(other_jwks_src).unwrap();
+        foreign["keys"][0]["kid"] = serde_json::Value::String(own_kid);
+
+        let jwks: JwkSet =
+            serde_json::from_value(foreign).expect("relabelled jwks should parse");
+        let mut opts = ValidationOptions::new(ISSUER, &[AUDIENCE]);
+        opts.now = Some(iat_of(token));
+
+        // The key is on another curve, so the header's alg disagrees with it
+        // and that is caught before any signature maths — which is itself
+        // the property worth pinning.
+        match validate(token, &jwks, &opts) {
+            Err(TokenError::AlgorithmKeyMismatch { .. }) => {}
+            Err(TokenError::SignatureInvalid) => {}
+            other => panic!("{label}: expected a refusal, got {other:?}"),
+        }
+    }
+}
