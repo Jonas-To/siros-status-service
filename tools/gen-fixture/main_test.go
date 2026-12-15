@@ -54,7 +54,7 @@ func TestWriteProducesVerifiableFixtures(t *testing.T) {
 				t.Error("signing key is not an EC private key PEM block")
 			}
 
-			sig, err := jose.ParseSigned(token, []jose.SignatureAlgorithm{jose.SignatureAlgorithm(f.alg)})
+			sig, err := jose.ParseSignedCompact(token, []jose.SignatureAlgorithm{jose.SignatureAlgorithm(f.alg)})
 			if err != nil {
 				t.Fatalf("parse token as %s: %v", f.alg, err)
 			}
