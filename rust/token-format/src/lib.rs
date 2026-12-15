@@ -1,11 +1,12 @@
-//! Decode and validate the ES256 access tokens minted by
+//! Decode and validate the ECDSA access tokens minted by
 //! `internal/accesstoken.KeyManager` (this service's own Authorization
 //! Server, `cmd/as` — see `docs/design.md` §15.2/§15.3) and normally
 //! verified by `go-tokenauth`'s `validator.Validator`.
 //!
 //! This crate does **not** fetch a JWKS itself, and does not implement
-//! anything beyond the one algorithm/claim shape this service's AS actually
-//! issues (`ES256`, `go-tokenauth/claims.AccessTokenClaims`) — it is
+//! anything beyond the algorithms and claim shape this service's AS actually
+//! issues (`ES256`, `ES384` and `ES512` over
+//! `go-tokenauth/claims.AccessTokenClaims`) — it is
 //! deliberately not a general-purpose JWT library. A caller supplies an
 //! already-fetched [`JwkSet`] (however it got it — an HTTP fetch, a KV
 //! Store cache, a config file) and gets back validated claims. That split
@@ -26,7 +27,7 @@
 use std::fmt;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+use p256::ecdsa::signature::Verifier;
 use serde::{Deserialize, Deserializer};
 
 /// The claims carried by a `go-tokenauth/claims.AccessTokenClaims`-shaped
@@ -149,6 +150,14 @@ pub enum TokenError {
     MissingKid,
     UnknownKid(String),
     UnsupportedKeyType(String),
+    /// The header named one algorithm and the JWKS key can only produce
+    /// another. Kept distinct from [`TokenError::UnsupportedAlgorithm`]
+    /// because it is the signature of an algorithm-confusion attempt, not of
+    /// a token this service simply does not issue.
+    AlgorithmKeyMismatch {
+        alg: String,
+        key_alg: &'static str,
+    },
     InvalidKey(String),
     SignatureInvalid,
     InvalidClaims(String),
@@ -163,10 +172,11 @@ impl fmt::Display for TokenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TokenError::Malformed(why) => write!(f, "token-format: malformed token: {why}"),
-            TokenError::UnsupportedAlgorithm(alg) => write!(f, "token-format: unsupported algorithm {alg:?} (only ES256 is issued by this service's AS)"),
+            TokenError::UnsupportedAlgorithm(alg) => write!(f, "token-format: unsupported algorithm {alg:?} (ES256, ES384 and ES512 are accepted)"),
+            TokenError::AlgorithmKeyMismatch { alg, key_alg } => write!(f, "token-format: token header says {alg:?} but the key it names can only produce {key_alg:?}"),
             TokenError::MissingKid => write!(f, "token-format: token header has no kid"),
             TokenError::UnknownKid(kid) => write!(f, "token-format: no key in the supplied JWKS with kid {kid:?}"),
-            TokenError::UnsupportedKeyType(kty) => write!(f, "token-format: unsupported key type {kty:?} (only EC P-256 is issued by this service's AS)"),
+            TokenError::UnsupportedKeyType(kty) => write!(f, "token-format: unsupported key type {kty:?} (EC P-256, P-384 and P-521 are accepted)"),
             TokenError::InvalidKey(why) => write!(f, "token-format: invalid key material: {why}"),
             TokenError::SignatureInvalid => write!(f, "token-format: signature verification failed"),
             TokenError::InvalidClaims(why) => write!(f, "token-format: could not parse claims: {why}"),
@@ -187,8 +197,10 @@ struct Header {
     kid: Option<String>,
 }
 
-/// Decodes and fully validates `token` against `jwks`: signature (ES256
-/// only — the only algorithm this service's AS issues), `iss` (exact
+/// Decodes and fully validates `token` against `jwks`: signature (ES256,
+/// ES384 or ES512 — the algorithms this service's AS issues; the key's
+/// own curve decides which, and a header naming a different one is
+/// refused), `iss` (exact
 /// match), `aud` (non-empty intersection with `opts.audience`, matching
 /// go-jose's `AnyAudience` semantics), and `exp`/`nbf`/`iat` with
 /// `opts.leeway_secs` — the exact checks `Claims.ValidateWithLeeway`
@@ -220,7 +232,7 @@ pub fn validate(
         .map_err(|_| TokenError::Malformed("header is not valid base64url".into()))?;
     let header: Header = serde_json::from_slice(&header_bytes)
         .map_err(|e| TokenError::Malformed(format!("header is not valid JSON: {e}")))?;
-    if header.alg != "ES256" {
+    if !matches!(header.alg.as_str(), "ES256" | "ES384" | "ES512") {
         return Err(TokenError::UnsupportedAlgorithm(header.alg));
     }
     let kid = header.kid.ok_or(TokenError::MissingKid)?;
@@ -228,16 +240,24 @@ pub fn validate(
     let jwk = jwks
         .find(&kid)
         .ok_or_else(|| TokenError::UnknownKid(kid.clone()))?;
+
+    // The key decides the algorithm, and the header has to agree with it.
+    // Reading the algorithm out of the token and the key out of the JWKS
+    // independently is how algorithm-confusion bugs happen: a token header
+    // claiming ES256 over a P-384 key must not pick an ES256 verifier.
     let verifying_key = verifying_key_from_jwk(jwk)?;
+    if header.alg != verifying_key.alg() {
+        return Err(TokenError::AlgorithmKeyMismatch {
+            alg: header.alg,
+            key_alg: verifying_key.alg(),
+        });
+    }
 
     let signing_input = format!("{header_b64}.{payload_b64}");
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
         .map_err(|_| TokenError::Malformed("signature is not valid base64url".into()))?;
-    let signature = Signature::from_slice(&sig_bytes).map_err(|_| TokenError::SignatureInvalid)?;
-    verifying_key
-        .verify(signing_input.as_bytes(), &signature)
-        .map_err(|_| TokenError::SignatureInvalid)?;
+    verifying_key.verify(signing_input.as_bytes(), &sig_bytes)?;
 
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
@@ -273,16 +293,70 @@ pub fn validate(
     Ok(claims)
 }
 
-fn verifying_key_from_jwk(jwk: &Jwk) -> Result<VerifyingKey, TokenError> {
+/// A verifying key for one of the curves this crate accepts.
+///
+/// The variant is chosen from the JWK's `crv`, never from the token header,
+/// so the key material decides which algorithm is in play.
+enum AnyVerifyingKey {
+    P256(p256::ecdsa::VerifyingKey),
+    P384(p384::ecdsa::VerifyingKey),
+    P521(p521::ecdsa::VerifyingKey),
+}
+
+impl AnyVerifyingKey {
+    /// The one JWS algorithm this key can produce (RFC 7518 section 3.4
+    /// pairs each curve with exactly one).
+    fn alg(&self) -> &'static str {
+        match self {
+            AnyVerifyingKey::P256(_) => "ES256",
+            AnyVerifyingKey::P384(_) => "ES384",
+            AnyVerifyingKey::P521(_) => "ES512",
+        }
+    }
+
+    fn verify(&self, signing_input: &[u8], sig: &[u8]) -> Result<(), TokenError> {
+        // JWS carries ECDSA signatures as the fixed-width concatenation
+        // R || S, each half the curve's field size (RFC 7518 section 3.4),
+        // so a wrong length is a malformed signature rather than a bad one.
+        match self {
+            AnyVerifyingKey::P256(k) => {
+                let s = p256::ecdsa::Signature::from_slice(sig)
+                    .map_err(|_| TokenError::SignatureInvalid)?;
+                k.verify(signing_input, &s)
+            }
+            AnyVerifyingKey::P384(k) => {
+                let s = p384::ecdsa::Signature::from_slice(sig)
+                    .map_err(|_| TokenError::SignatureInvalid)?;
+                k.verify(signing_input, &s)
+            }
+            AnyVerifyingKey::P521(k) => {
+                let s = p521::ecdsa::Signature::from_slice(sig)
+                    .map_err(|_| TokenError::SignatureInvalid)?;
+                k.verify(signing_input, &s)
+            }
+        }
+        .map_err(|_| TokenError::SignatureInvalid)
+    }
+}
+
+fn verifying_key_from_jwk(jwk: &Jwk) -> Result<AnyVerifyingKey, TokenError> {
     if jwk.kty != "EC" {
         return Err(TokenError::UnsupportedKeyType(jwk.kty.clone()));
     }
-    if jwk.crv.as_deref() != Some("P-256") {
-        return Err(TokenError::UnsupportedKeyType(format!(
-            "EC/{}",
-            jwk.crv.as_deref().unwrap_or("?")
-        )));
-    }
+    let crv = jwk.crv.as_deref().unwrap_or("");
+
+    // Coordinate width is fixed by the curve, and a JWK that disagrees with
+    // its own crv is rejected rather than padded or truncated: RFC 7518
+    // section 6.2.1.2 requires the full-size octet string for the curve.
+    let coord_len = match crv {
+        "P-256" => 32,
+        "P-384" => 48,
+        "P-521" => 66,
+        other => {
+            return Err(TokenError::UnsupportedKeyType(format!("EC/{other}")));
+        }
+    };
+
     let x = URL_SAFE_NO_PAD
         .decode(
             jwk.x
@@ -297,20 +371,30 @@ fn verifying_key_from_jwk(jwk: &Jwk) -> Result<VerifyingKey, TokenError> {
                 .ok_or_else(|| TokenError::InvalidKey("missing y".into()))?,
         )
         .map_err(|_| TokenError::InvalidKey("y is not valid base64url".into()))?;
-    if x.len() != 32 || y.len() != 32 {
-        return Err(TokenError::InvalidKey(
-            "x/y must each be 32 bytes for P-256".into(),
-        ));
+    if x.len() != coord_len || y.len() != coord_len {
+        return Err(TokenError::InvalidKey(format!(
+            "x/y must each be {coord_len} bytes for {crv}"
+        )));
     }
 
-    // Uncompressed SEC1 point: 0x04 || X || Y (RFC 7518 §6.2.1's x/y are
-    // exactly those coordinates, base64url-encoded with no padding).
-    let mut point = Vec::with_capacity(65);
+    // Uncompressed SEC1 point: 0x04 || X || Y (RFC 7518 section 6.2.1's x/y
+    // are exactly those coordinates, base64url-encoded with no padding).
+    let mut point = Vec::with_capacity(1 + 2 * coord_len);
     point.push(0x04);
     point.extend_from_slice(&x);
     point.extend_from_slice(&y);
 
-    VerifyingKey::from_sec1_bytes(&point).map_err(|e| TokenError::InvalidKey(e.to_string()))
+    match crv {
+        "P-256" => p256::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+            .map(AnyVerifyingKey::P256)
+            .map_err(|e| TokenError::InvalidKey(e.to_string())),
+        "P-384" => p384::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+            .map(AnyVerifyingKey::P384)
+            .map_err(|e| TokenError::InvalidKey(e.to_string())),
+        _ => p521::ecdsa::VerifyingKey::from_sec1_bytes(&point)
+            .map(AnyVerifyingKey::P521)
+            .map_err(|e| TokenError::InvalidKey(e.to_string())),
+    }
 }
 
 fn current_unix_time() -> i64 {

@@ -1,13 +1,13 @@
 # token-format
 
-Decodes and validates the ES256 access tokens minted by
+Decodes and validates the ECDSA access tokens minted by
 `internal/accesstoken.KeyManager` (this service's own Authorization
 Server, `cmd/as` — see `docs/design.md` §15.2/§15.3), matching what
 [`go-tokenauth`](https://github.com/sirosfoundation/go-tokenauth)'s
 `validator.Validator` checks: signature, `iss`, `aud` (intersection
 against an accepted set), and `exp`/`nbf`/`iat` with leeway.
 
-This is not a general-purpose JWT library — it only implements `ES256`
+This is not a general-purpose JWT library — it only implements `ES256`, `ES384` and `ES512`
 and the `go-tokenauth/claims.AccessTokenClaims` claim shape. The AS signs
 with its key's own algorithm, so this crate needs ES384 support before
 it can sit in front of an AS configured with a P-384 key. It also does not fetch a JWKS
