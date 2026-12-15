@@ -320,7 +320,11 @@ fn tampered_payload_rejected_on_every_curve() {
         ("ES512", TOKEN_P521, JWKS_P521_JSON),
     ] {
         let token = token_src.trim();
-        assert_eq!(header_alg(token), label, "{label} fixture has the wrong alg");
+        assert_eq!(
+            header_alg(token),
+            label,
+            "{label} fixture has the wrong alg"
+        );
 
         let jwks: JwkSet = serde_json::from_str(jwks_src).expect("fixture jwks should parse");
         let mut opts = ValidationOptions::new(ISSUER, &[AUDIENCE]);
@@ -367,8 +371,7 @@ fn signature_from_another_key_rejected_on_every_curve() {
         let mut foreign: serde_json::Value = serde_json::from_str(other_jwks_src).unwrap();
         foreign["keys"][0]["kid"] = serde_json::Value::String(own_kid);
 
-        let jwks: JwkSet =
-            serde_json::from_value(foreign).expect("relabelled jwks should parse");
+        let jwks: JwkSet = serde_json::from_value(foreign).expect("relabelled jwks should parse");
         let mut opts = ValidationOptions::new(ISSUER, &[AUDIENCE]);
         opts.now = Some(iat_of(token));
 
