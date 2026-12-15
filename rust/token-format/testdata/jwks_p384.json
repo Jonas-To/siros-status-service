@@ -1,0 +1,13 @@
+{
+  "keys": [
+    {
+      "use": "sig",
+      "kty": "EC",
+      "kid": "test-key-p384",
+      "crv": "P-384",
+      "alg": "ES384",
+      "x": "o3q_dFfuSgEXzKt8nO3HkuSNT56UG9Z30kXeKGBg4_GC33To-zLRlAbfchJeKS80",
+      "y": "wRCjJw9V0zk4yEwfBMZJQdYMhZQKrg4W1w3ni5A7E3ktMjH-8ITfWfPLNfW0pvQQ"
+    }
+  ]
+}

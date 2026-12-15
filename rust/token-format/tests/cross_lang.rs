@@ -14,6 +14,14 @@ use token_format::{validate, JwkSet, TokenError, ValidationOptions};
 const TOKEN: &str = include_str!("../testdata/token.txt");
 const JWKS_JSON: &str = include_str!("../testdata/jwks.json");
 
+// One fixture per curve the AS can sign with, each minted by the same Go
+// issuance path. Asserting ES384/ES512 against tokens this crate signed
+// itself would only prove self-consistency.
+const TOKEN_P384: &str = include_str!("../testdata/token_p384.txt");
+const JWKS_P384_JSON: &str = include_str!("../testdata/jwks_p384.json");
+const TOKEN_P521: &str = include_str!("../testdata/token_p521.txt");
+const JWKS_P521_JSON: &str = include_str!("../testdata/jwks_p521.json");
+
 // Matches tools/gen-fixture/main.go's Issue() call exactly.
 const ISSUER: &str = "https://as.example.org";
 const AUDIENCE: &str = "siros-status-service";
@@ -153,5 +161,145 @@ fn malformed_token_rejected() {
     match validate("not-a-jwt", &jwks, &opts) {
         Err(TokenError::Malformed(_)) => {}
         other => panic!("expected Malformed, got {other:?}"),
+    }
+}
+
+/// Reads `iat` out of an arbitrary fixture token, the same way
+/// [`fixture_iat`] does for the P-256 one.
+fn iat_of(token: &str) -> i64 {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let payload_b64 = token
+        .trim()
+        .split('.')
+        .nth(1)
+        .expect("token has a payload segment");
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .expect("payload is valid base64url");
+    let v: serde_json::Value = serde_json::from_slice(&bytes).expect("payload is valid JSON");
+    v["iat"].as_i64().expect("fixture token has an iat claim")
+}
+
+fn header_alg(token: &str) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let header_b64 = token.trim().split('.').next().expect("token has a header");
+    let bytes = URL_SAFE_NO_PAD
+        .decode(header_b64)
+        .expect("header is valid base64url");
+    let v: serde_json::Value = serde_json::from_slice(&bytes).expect("header is valid JSON");
+    v["alg"].as_str().expect("header has an alg").to_string()
+}
+
+#[test]
+fn es384_token_decodes_and_verifies() {
+    let token = TOKEN_P384.trim();
+    // Guards the fixture itself: if gen-fixture ever stopped minting ES384
+    // here, the test below would still pass while testing nothing new.
+    assert_eq!(header_alg(token), "ES384", "the P-384 fixture is not ES384");
+
+    let jwks: JwkSet = serde_json::from_str(JWKS_P384_JSON).expect("p384 jwks should parse");
+    let mut opts = ValidationOptions::new(ISSUER, &[AUDIENCE]);
+    opts.now = Some(iat_of(token));
+
+    let claims = validate(token, &jwks, &opts).expect("ES384 fixture token should validate");
+    assert_eq!(claims.iss, ISSUER);
+    assert_eq!(claims.sub, SUBJECT);
+    assert_eq!(claims.tenant_id, TENANT_ID);
+}
+
+#[test]
+fn es512_token_decodes_and_verifies() {
+    let token = TOKEN_P521.trim();
+    assert_eq!(header_alg(token), "ES512", "the P-521 fixture is not ES512");
+
+    let jwks: JwkSet = serde_json::from_str(JWKS_P521_JSON).expect("p521 jwks should parse");
+    let mut opts = ValidationOptions::new(ISSUER, &[AUDIENCE]);
+    opts.now = Some(iat_of(token));
+
+    let claims = validate(token, &jwks, &opts).expect("ES512 fixture token should validate");
+    assert_eq!(claims.iss, ISSUER);
+    assert_eq!(claims.sub, SUBJECT);
+    assert_eq!(claims.tenant_id, TENANT_ID);
+}
+
+#[test]
+fn es384_signature_does_not_verify_under_the_p256_key() {
+    // Wrong key entirely: the kid is not in this key set.
+    let jwks = jwks();
+    let token = TOKEN_P384.trim();
+    let mut opts = ValidationOptions::new(ISSUER, &[AUDIENCE]);
+    opts.now = Some(iat_of(token));
+
+    match validate(token, &jwks, &opts) {
+        Err(TokenError::UnknownKid(_)) => {}
+        other => panic!("expected UnknownKid, got {other:?}"),
+    }
+}
+
+/// The header must not be able to choose the verifier. A token whose header
+/// claims ES256 while the key named by its `kid` is P-384 has to be refused
+/// outright, not verified under whichever algorithm the attacker named.
+#[test]
+fn header_alg_disagreeing_with_the_key_is_rejected() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let token = TOKEN_P384.trim();
+    let mut parts = token.split('.');
+    let (h, p, sig) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+
+    // Rewrite only the header's alg, keeping its kid, so the token still
+    // names the P-384 key.
+    let header_bytes = URL_SAFE_NO_PAD.decode(h).unwrap();
+    let mut header: serde_json::Value = serde_json::from_slice(&header_bytes).unwrap();
+    header["alg"] = serde_json::Value::String("ES256".into());
+    let forged_h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+    let forged = format!("{forged_h}.{p}.{sig}");
+
+    let jwks: JwkSet = serde_json::from_str(JWKS_P384_JSON).expect("p384 jwks should parse");
+    let mut opts = ValidationOptions::new(ISSUER, &[AUDIENCE]);
+    opts.now = Some(iat_of(token));
+
+    match validate(&forged, &jwks, &opts) {
+        Err(TokenError::AlgorithmKeyMismatch { alg, key_alg }) => {
+            assert_eq!(alg, "ES256");
+            assert_eq!(key_alg, "ES384");
+        }
+        other => panic!("expected AlgorithmKeyMismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn unsupported_algorithm_still_rejected() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let token = token();
+    let mut parts = token.split('.');
+    let (h, p, sig) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    let header_bytes = URL_SAFE_NO_PAD.decode(h).unwrap();
+    let mut header: serde_json::Value = serde_json::from_slice(&header_bytes).unwrap();
+    // The classic one: "none" must never be accepted, and neither must an
+    // HMAC algorithm, which would otherwise invite verifying a signature
+    // with the public key as the shared secret.
+    for alg in ["none", "HS256", "RS256"] {
+        header["alg"] = serde_json::Value::String(alg.into());
+        let forged_h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+        let forged = format!("{forged_h}.{p}.{sig}");
+
+        let jwks = jwks();
+        let mut opts = ValidationOptions::new(ISSUER, &[AUDIENCE]);
+        opts.now = Some(fixture_iat());
+
+        match validate(&forged, &jwks, &opts) {
+            Err(TokenError::UnsupportedAlgorithm(got)) => assert_eq!(got, alg),
+            other => panic!("expected UnsupportedAlgorithm for {alg}, got {other:?}"),
+        }
     }
 }

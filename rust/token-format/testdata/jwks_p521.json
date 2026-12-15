@@ -1,0 +1,13 @@
+{
+  "keys": [
+    {
+      "use": "sig",
+      "kty": "EC",
+      "kid": "test-key-p521",
+      "crv": "P-521",
+      "alg": "ES512",
+      "x": "AXOJ2GP1kcDQxdI-o2OREwslCALunUFjHxTYn8uXoYjbQAEe8LmZo_1YidASJwC0lo7IIm24r-Mxss-HzamIvHCe",
+      "y": "AVArzvKi-fuCPtvzXkfBXJ1ILBtXauKrN-Z7Lmlo8FoIC8ZoJGpdjETpjnEIqb_8pB-qFd_2YsbXATOyDZ5aC9XM"
+    }
+  ]
+}
